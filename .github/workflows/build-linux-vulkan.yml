@@ -1,0 +1,162 @@
+name: build-linux-vulkan
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to create/update (e.g. cohere-draftbias-v0.6.0-1)"
+        required: false
+        default: "cohere-draftbias-v0.6.0-1"
+        type: string
+  push:
+    branches:
+      - "feat/cohere-draft-bias"
+    paths:
+      - ".github/workflows/build-linux-vulkan.yml"
+      - "scripts/ci/package_linux_vulkan.py"
+      - "src/**"
+      - "include/**"
+      - "CMakeLists.txt"
+      - "CMakePresets.json"
+    tags:
+      - "cohere-draftbias-*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: linux-${{ matrix.arch }}-cpu-vulkan
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            image: quay.io/pypa/manylinux_2_28_x86_64
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            image: quay.io/pypa/manylinux_2_28_aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache manylinux Vulkan toolchain
+        uses: actions/cache@v4
+        with:
+          path: vk-toolchain-cache
+          key: vk-toolchain-linux-${{ matrix.arch }}-${{ hashFiles('scripts/ci/manylinux-vulkan-toolchain.sh') }}
+
+      - name: Resolve release metadata
+        id: meta
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            TAG="$GITHUB_REF_NAME"
+          elif [ -n "${{ inputs.release_tag }}" ]; then
+            TAG="${{ inputs.release_tag }}"
+          else
+            TAG="cohere-draftbias-v0.6.0-1"
+          fi
+          VER="${TAG#cohere-draftbias-v}"
+          VER="${VER#cohere-draftbias-}"
+          ARCHIVE="transcribe-native-${VER}-linux-${{ matrix.arch }}-cpu-vulkan.tar.gz"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "ver=${VER}" >> "$GITHUB_OUTPUT"
+          echo "archive=${ARCHIVE}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and package inside manylinux_2_28
+        env:
+          VER: ${{ steps.meta.outputs.ver }}
+          ARCH: ${{ matrix.arch }}
+          ARCHIVE: ${{ steps.meta.outputs.archive }}
+          IMAGE: ${{ matrix.image }}
+        run: |
+          set -euo pipefail
+          mkdir -p vk-toolchain-cache dist
+          HOST_UID="$(id -u)"
+          HOST_GID="$(id -g)"
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/work" \
+            -v "$GITHUB_WORKSPACE/vk-toolchain-cache:/vk-toolchain-cache" \
+            -w /work \
+            -e VK_TOOLCHAIN_CACHE=/vk-toolchain-cache \
+            -e VER="$VER" \
+            -e ARCH="$ARCH" \
+            -e ARCHIVE="$ARCHIVE" \
+            -e HOST_UID="$HOST_UID" \
+            -e HOST_GID="$HOST_GID" \
+            "$IMAGE" \
+            bash -euxo pipefail -c '
+              bash scripts/ci/manylinux-vulkan-toolchain.sh
+              PYBIN=$(ls -d /opt/python/cp312-cp312/bin 2>/dev/null || ls -d /opt/python/cp3*/bin | head -1)
+              "$PYBIN/pip" install --quiet cmake ninja
+              export PATH="$PYBIN:/usr/local/bin:$PATH"
+              cmake --version
+              ninja --version
+              glslc --version
+              cmake --preset wheel-linux-cpu-vulkan -DCMAKE_PREFIX_PATH=/usr/local
+              cmake --build build-wheel -j"$(nproc)"
+              "$PYBIN/python" scripts/ci/package_linux_vulkan.py \
+                --build-dir build-wheel \
+                --out-dir dist \
+                --version "$VER" \
+                --arch "$ARCH" \
+                --archive-name "$ARCHIVE"
+              rm -rf build-wheel
+              chown -R "$HOST_UID:$HOST_GID" dist vk-toolchain-cache
+            '
+
+      - name: Host extraction and symbol smoke test
+        env:
+          ARCHIVE: ${{ steps.meta.outputs.archive }}
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -c "${ARCHIVE}.sha256")
+          python3 scripts/ci/package_linux_vulkan.py --smoke-tarball "dist/${ARCHIVE}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-linux-${{ matrix.arch }}-cpu-vulkan
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish Linux Release assets
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Resolve release tag
+        id: meta
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            TAG="$GITHUB_REF_NAME"
+          elif [ -n "${{ inputs.release_tag }}" ]; then
+            TAG="${{ inputs.release_tag }}"
+          else
+            TAG="cohere-draftbias-v0.6.0-1"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-linux-*-cpu-vulkan
+          merge-multiple: true
+          path: dist
+
+      - name: Upload Linux tarballs to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          ls -la dist/
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.tar.gz dist/*.sha256 \
+              --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" dist/*.tar.gz dist/*.sha256 \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "transcribe.cpp $TAG (Cohere v2 draft-bias)" \
+              --notes "Fork build of handy-computer/transcribe.cpp v0.6.0 adding Cohere Transcribe 2.0 soft draft-bias, speculative prefill verification, and early repetition guard."
+          fi
