@@ -26,6 +26,7 @@
 #include "transcribe-log.h"
 #include "transcribe-mel.h"
 #include "transcribe-meta.h"
+#include "transcribe-repetition-guard.h"
 #include "weights.h"
 
 #include <algorithm>
@@ -814,10 +815,80 @@ transcribe_status encode_piece(CohereV2Session *     s,
 // Decoder: greedy generation over one or more streams
 // ---------------------------------------------------------------------------
 
+// Keep a near-tie draft token; a clearly better token always wins.
+// Mirrors realtime_subtitle/local_inference/spec_decode.py::choose_draft_token.
+int32_t choose_draft_token(const float * logits,
+                           int           vocab_size,
+                           int32_t       expected,
+                           float         bias,
+                           bool &        biased_out) {
+    biased_out     = false;
+    int32_t best   = 0;
+    float   best_v = logits[0];
+    for (int32_t i = 1; i < vocab_size; ++i) {
+        if (logits[i] > best_v) {
+            best_v = logits[i];
+            best   = i;
+        }
+    }
+    if (bias > 0.0f && expected >= 0 && expected < vocab_size && expected != best &&
+        (best_v - logits[expected]) <= bias) {
+        biased_out = true;
+        return expected;
+    }
+    return best;
+}
+
+// Tracks alignment of freshly emitted tokens against the previous partial's
+// draft so a mid-sentence correction can realign and keep biasing the rest.
+struct DraftTracker {
+    const std::vector<int32_t> & draft;
+    int                          window  = 8;
+    int                          pos     = -1;
+    int                          gen_idx = -1;
+
+    void record_match(int draft_idx, int emitted_idx) {
+        pos     = draft_idx;
+        gen_idx = emitted_idx;
+    }
+
+    int next_draft_index(int32_t emitted_tok, int emitted_idx) {
+        const int n = static_cast<int>(draft.size());
+        if (n <= 0) {
+            return -1;
+        }
+        const int expected = pos + (emitted_idx - gen_idx);
+        const int w_fwd    = window;
+        const int w_back   = window / 2;
+        int       found    = -1;
+        for (int d = 0; d <= std::max(w_fwd, w_back); ++d) {
+            const int ahead = expected + d;
+            if (d <= w_fwd && ahead >= 0 && ahead < n && draft[static_cast<size_t>(ahead)] == emitted_tok) {
+                found = ahead;
+                break;
+            }
+            const int behind = expected - d;
+            if (d > 0 && d <= w_back && behind >= 0 && behind < n &&
+                draft[static_cast<size_t>(behind)] == emitted_tok) {
+                found = behind;
+                break;
+            }
+        }
+        if (found < 0) {
+            return -1;
+        }
+        pos                = found;
+        gen_idx            = emitted_idx;
+        const int next_idx = found + 1;
+        return (next_idx < n) ? next_idx : -1;
+    }
+};
+
 struct StreamOut {
     std::vector<int32_t> generated;  // without eos
-    bool                 eos       = false;
-    bool                 truncated = false;
+    bool                 eos                   = false;
+    bool                 truncated             = false;
+    bool                 stopped_on_repetition = false;
 };
 
 struct DecodeRequest {
@@ -902,9 +973,109 @@ transcribe_status decode_streams(CohereV2Session *                    s,
         return sgemm_split && n_tok < kSgemmMinRows && n_streams > 1;
     };
 
+    // Optional single-stream draft bias + speculative prefill + repetition guard.
+    std::vector<int32_t> draft;
+    if (single && !req.long_form && !s->draft_tokens.empty()) {
+        draft.reserve(s->draft_tokens.size());
+        for (int32_t tid : s->draft_tokens) {
+            if (tid < 0 || tid >= hp.vocab_size || tid == eos) {
+                break;
+            }
+            draft.push_back(tid);
+        }
+    }
+    const float draft_bias =
+        (single && !req.long_form && !draft.empty() && s->draft_bias > 0.0f) ? s->draft_bias : 0.0f;
+    const int  bias_protected = std::max(0, static_cast<int>(draft.size()) - std::max(0, s->draft_bias_tail));
+    const bool rep_guard      = single && !req.long_form && s->draft_repetition_guard;
+    constexpr int kMaxPrefillDraft = 128;
+    const int max_k = std::max(0, req.cap - P - 1);
+    const int K     = (single && !req.long_form && !draft.empty())
+                          ? std::min({ static_cast<int>(draft.size()), max_k, kMaxPrefillDraft })
+                          : 0;
+    DraftTracker tracker{ draft };
+    int          n_drafted  = 0;
+    int          n_accepted = 0;
+    int          n_biased   = 0;
+    int          n_passes   = 0;
+    if (single) {
+        s->last_draft_drafted  = 0;
+        s->last_draft_accepted = 0;
+        s->last_draft_biased   = 0;
+        s->last_draft_passes   = 0;
+    }
+
     // ---- prefill (step 0) ----
+    std::vector<int>     active;
     std::vector<int32_t> next(B, 0);
-    {
+    if (K > 0) {
+        const int     n_prefill = P + K;
+        DecodeOptions opt;
+        opt.n_tok         = n_prefill;
+        opt.force_vec_dot = force_for(n_prefill, 1);
+        opt.dumps_decoder = false;
+        opt.dumps_full    = false;
+        if (const auto st = new_compute_ctx(s, 65536, 16384); st != TRANSCRIBE_OK) {
+            return st;
+        }
+        DecodeGraph          dg = build_decode_graph(s->compute_ctx, m->weights, hp, streams, opt);
+        std::vector<int32_t> toks;
+        toks.reserve(static_cast<size_t>(n_prefill));
+        toks.insert(toks.end(), prompt.begin(), prompt.end());
+        toks.insert(toks.end(), draft.begin(), draft.begin() + K);
+        if (const auto st = alloc_and_compute(
+                s, dg.graph, [&]() { fill_decode_inputs(dg, hp, streams, n_prefill, toks); }, "prefill-draft");
+            st != TRANSCRIBE_OK) {
+            return st;
+        }
+        n_passes  = 1;
+        n_drafted = K;
+
+        const size_t       V = static_cast<size_t>(hp.vocab_size);
+        std::vector<float> prefill_logits(static_cast<size_t>(K + 1) * V);
+        ggml_backend_tensor_get(dg.logits, prefill_logits.data(), static_cast<size_t>(P - 1) * V * sizeof(float),
+                                prefill_logits.size() * sizeof(float));
+
+        for (int j = 0; j <= K; ++j) {
+            const float * row      = prefill_logits.data() + static_cast<size_t>(j) * V;
+            const int32_t expected = (j < static_cast<int>(draft.size()) && j < bias_protected)
+                                         ? draft[static_cast<size_t>(j)]
+                                         : -1;
+            bool          biased   = false;
+            const int32_t chosen   = choose_draft_token(row, hp.vocab_size, expected, draft_bias, biased);
+            if (biased) {
+                ++n_biased;
+            }
+            if (chosen == eos) {
+                outs[0].eos       = true;
+                streams[0].n_past = P + j;
+                break;
+            }
+            outs[0].generated.push_back(chosen);
+            if (rep_guard && transcribe::stop_on_repetition(outs[0].generated, kTag)) {
+                outs[0].stopped_on_repetition = true;
+                streams[0].n_past             = P + j;
+                break;
+            }
+            if (P + j + 1 >= req.cap) {
+                if (rep_guard) {
+                    transcribe::trim_repetition_at_budget_stop(outs[0].generated, kTag);
+                }
+                outs[0].truncated = true;
+                streams[0].n_past = P + j;
+                break;
+            }
+            if (j < K && chosen == draft[static_cast<size_t>(j)]) {
+                ++n_accepted;
+                tracker.record_match(j, j);
+                continue;
+            }
+            // Either diverged at j < K or emitted the bonus token at j == K.
+            streams[0].n_past = P + j;
+            active.push_back(0);
+            break;
+        }
+    } else {
         DecodeOptions opt;
         opt.n_tok         = P;
         opt.force_vec_dot = force_for(P, B);
@@ -924,6 +1095,7 @@ transcribe_status decode_streams(CohereV2Session *                    s,
             st != TRANSCRIBE_OK) {
             return st;
         }
+        n_passes = 1;
         dump_list(dg.dumps);
         if (single && req.long_form && req.dump != DumpLevel::None) {
             transcribe::debug::dump_tensor("dec.logits_raw", dg.logits, kTag);
@@ -934,36 +1106,51 @@ transcribe_status decode_streams(CohereV2Session *                    s,
             next[b]           = am[static_cast<size_t>(b) * P + (P - 1)];
             streams[b].n_past = P;
         }
-    }
-
-    // ---- greedy steps ----
-    std::vector<int> active;
-    for (int b = 0; b < B; ++b) {
-        if (next[b] == eos) {
-            outs[b].eos = true;
-        } else {
-            outs[b].generated.push_back(next[b]);
-            if (P + 1 >= req.cap) {
-                outs[b].truncated = true;  // the sequence is full without eos
+        for (int b = 0; b < B; ++b) {
+            if (next[b] == eos) {
+                outs[b].eos = true;
             } else {
-                active.push_back(b);
+                outs[b].generated.push_back(next[b]);
+                if (P + 1 >= req.cap) {
+                    outs[b].truncated = true;  // the sequence is full without eos
+                } else {
+                    active.push_back(b);
+                }
             }
         }
     }
-    bool             reserved     = false;
-    int              step         = 0;
+
+    // ---- greedy steps ----
+    bool               reserved     = false;
+    int                step         = 0;
     // GPU: one position-independent step graph per set of active streams
     // (DecodeOptions::static_kv), built and allocated once and refilled each
     // step; rebuilt only when a stream finishes. CPU: the exact-length graph
     // of every step (the reference-dtype parity path).
-    const bool       static_steps = !primary_is_cpu(m);
-    DecodeGraph      sg;
-    std::vector<int> sg_active;
-    int              sg_window = 0;
+    const bool         static_steps = !primary_is_cpu(m);
+    DecodeGraph        sg;
+    std::vector<int>   sg_active;
+    int                sg_window = 0;
+    std::vector<float> step_logits;
     while (!active.empty()) {
         ++step;
+        ++n_passes;
         if (s->poll_abort()) {
+            if (single) {
+                s->last_draft_drafted  = n_drafted;
+                s->last_draft_accepted = n_accepted;
+                s->last_draft_biased   = n_biased;
+                s->last_draft_passes   = n_passes;
+            }
             return TRANSCRIBE_ERR_ABORTED;
+        }
+        int32_t expected_next = -1;
+        if (single && draft_bias > 0.0f && !outs[0].generated.empty()) {
+            const int gen_idx  = static_cast<int>(outs[0].generated.size()) - 1;
+            const int next_idx = tracker.next_draft_index(outs[0].generated.back(), gen_idx);
+            if (next_idx >= 0 && next_idx < bias_protected) {
+                expected_next = draft[static_cast<size_t>(next_idx)];
+            }
         }
         std::vector<DecStream> act;
         std::vector<int32_t>   toks;
@@ -1047,7 +1234,17 @@ transcribe_status decode_streams(CohereV2Session *                    s,
                                              2, kTag);
         }
         std::vector<int32_t> am(static_cast<size_t>(nb));
-        ggml_backend_tensor_get(dg.argmax, am.data(), 0, am.size() * sizeof(int32_t));
+        if (expected_next >= 0) {
+            step_logits.resize(static_cast<size_t>(hp.vocab_size));
+            ggml_backend_tensor_get(dg.logits, step_logits.data(), 0, step_logits.size() * sizeof(float));
+            bool biased = false;
+            am[0]       = choose_draft_token(step_logits.data(), hp.vocab_size, expected_next, draft_bias, biased);
+            if (biased) {
+                ++n_biased;
+            }
+        } else {
+            ggml_backend_tensor_get(dg.argmax, am.data(), 0, am.size() * sizeof(int32_t));
+        }
         std::vector<int> still;
         for (int i = 0; i < nb; ++i) {
             const int b = active[i];
@@ -1058,13 +1255,26 @@ transcribe_status decode_streams(CohereV2Session *                    s,
                 continue;
             }
             outs[b].generated.push_back(am[i]);
+            if (rep_guard && transcribe::stop_on_repetition(outs[b].generated, kTag)) {
+                outs[b].stopped_on_repetition = true;
+                continue;
+            }
             if (cur_len >= req.cap) {
+                if (rep_guard) {
+                    transcribe::trim_repetition_at_budget_stop(outs[b].generated, kTag);
+                }
                 outs[b].truncated = true;
                 continue;
             }
             still.push_back(b);
         }
         active.swap(still);
+    }
+    if (single) {
+        s->last_draft_drafted  = n_drafted;
+        s->last_draft_accepted = n_accepted;
+        s->last_draft_biased   = n_biased;
+        s->last_draft_passes   = n_passes;
     }
 
     // ---- teacher-forced logits (debug, full level, single stream) ----
@@ -1104,8 +1314,9 @@ struct PieceResult {
     std::string              text;   // stripped
     std::vector<AlignedWord> words;  // frames relative to the piece
     std::string              align_error;
-    int                      n_mel_valid = 0;
-    bool                     truncated   = false;
+    int                      n_mel_valid           = 0;
+    bool                     truncated             = false;
+    bool                     stopped_on_repetition = false;
 };
 
 void align_piece(CohereV2Model * m, const RunConfig & rc, const Encoded & e, bool dump, PieceResult & pr) {
@@ -1247,6 +1458,7 @@ transcribe_status transcribe_one(CohereV2Session * s,
     }
     const DumpLevel dump = allow_dumps ? rc.dump : DumpLevel::None;
 
+    s->last_generated_tokens.clear();
     std::vector<PieceResult> pieces;
     bool                     aborted = false;
     transcribe_status        err     = TRANSCRIBE_OK;
@@ -1301,8 +1513,12 @@ transcribe_status transcribe_one(CohereV2Session * s,
         dr.long_form = long_form;
         st           = decode_streams(s, m, { &enc }, dr, outs);
         if (!outs.empty()) {
-            pr.text      = m->text.decode(outs[0].generated.data(), outs[0].generated.size());
-            pr.truncated = outs[0].truncated;
+            pr.text                  = m->text.decode(outs[0].generated.data(), outs[0].generated.size());
+            pr.truncated             = outs[0].truncated;
+            pr.stopped_on_repetition = outs[0].stopped_on_repetition;
+            if (!long_form && !outs[0].stopped_on_repetition && !outs[0].truncated && st != TRANSCRIBE_ERR_ABORTED) {
+                s->last_generated_tokens = outs[0].generated;
+            }
         }
         if (st == TRANSCRIBE_OK && rc.want_words()) {
             align_piece(m, rc, enc, !long_form && dump >= DumpLevel::Light, pr);
@@ -1328,7 +1544,9 @@ transcribe_status transcribe_one(CohereV2Session * s,
         return err;
     }
     for (const auto & p : pieces) {
-        if (p.truncated) {
+        if (p.stopped_on_repetition) {
+            s->mark_repetition_stop();
+        } else if (p.truncated) {
             s->was_truncated = true;
             log_msg(TRANSCRIBE_LOG_LEVEL_WARN,
                     "%s: output truncated at the %d-token sequence cap before end-of-text; transcript may be "

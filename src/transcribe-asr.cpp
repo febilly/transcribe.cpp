@@ -2404,3 +2404,58 @@ extern "C" int transcribe_tokenize(const struct transcribe_model * model,
     return api_guard_value("transcribe_tokenize", INT_MIN,
                            [&] { return transcribe_tokenize_impl(model, text, tokens, n_max); });
 }
+
+extern "C" transcribe_status transcribe_session_set_draft_bias(struct transcribe_session * session,
+                                                               const int32_t *             draft_tokens,
+                                                               int                         n_draft_tokens,
+                                                               float                       bias,
+                                                               int                         bias_tail,
+                                                               int                         repetition_guard) {
+    return api_guard_status("transcribe_session_set_draft_bias", [&]() -> transcribe_status {
+        if (session == nullptr) {
+            return TRANSCRIBE_ERR_INVALID_ARG;
+        }
+        if (draft_tokens != nullptr && n_draft_tokens > 0) {
+            session->draft_tokens.assign(draft_tokens, draft_tokens + n_draft_tokens);
+        } else {
+            session->draft_tokens.clear();
+        }
+        session->draft_bias             = (bias > 0.0f) ? bias : 0.0f;
+        session->draft_bias_tail        = (bias_tail > 0) ? bias_tail : 0;
+        session->draft_repetition_guard = (repetition_guard != 0);
+        return TRANSCRIBE_OK;
+    });
+}
+
+extern "C" int transcribe_session_get_last_generated_tokens(const struct transcribe_session * session,
+                                                            int32_t *                         out_tokens,
+                                                            int                               max_tokens) {
+    if (session == nullptr) {
+        return 0;
+    }
+    const int n = static_cast<int>(session->last_generated_tokens.size());
+    if (out_tokens != nullptr && max_tokens > 0 && n > 0) {
+        const int copy_n = (n < max_tokens) ? n : max_tokens;
+        std::memcpy(out_tokens, session->last_generated_tokens.data(), static_cast<size_t>(copy_n) * sizeof(int32_t));
+    }
+    return n;
+}
+
+extern "C" void transcribe_session_get_draft_stats(const struct transcribe_session * session,
+                                                   int *                             out_drafted,
+                                                   int *                             out_accepted,
+                                                   int *                             out_biased,
+                                                   int *                             out_passes) {
+    if (out_drafted != nullptr) {
+        *out_drafted = (session != nullptr) ? session->last_draft_drafted : 0;
+    }
+    if (out_accepted != nullptr) {
+        *out_accepted = (session != nullptr) ? session->last_draft_accepted : 0;
+    }
+    if (out_biased != nullptr) {
+        *out_biased = (session != nullptr) ? session->last_draft_biased : 0;
+    }
+    if (out_passes != nullptr) {
+        *out_passes = (session != nullptr) ? session->last_draft_passes : 0;
+    }
+}

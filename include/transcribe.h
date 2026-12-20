@@ -2907,6 +2907,45 @@ TRANSCRIBE_API transcribe_status transcribe_batch_get_timings(const struct trans
                                                               int                               i,
                                                               struct transcribe_timings *       out);
 
+/*
+ * Soft draft-bias & speculative-prefill decoding (fork extension for streaming
+ * incremental re-decoding, currently honored by Cohere Transcribe 2.0
+ * single-stream runs).
+ *
+ * - draft_tokens / n_draft_tokens: previous partial's generated token IDs
+ *   (NULL or <= 0 clears the draft; tokens are copied into session storage).
+ * - bias: logit margin (<= 0 disables soft bias; exact speculative prefill
+ *   still runs when draft_tokens is non-empty).
+ * - bias_tail: trailing draft tokens left unbiased so live tails stay agile.
+ * - repetition_guard: non-zero enables early repetition-loop cut-off
+ *   (transcribe::stop_on_repetition -> TRANSCRIBE_ERR_OUTPUT_REPETITION).
+ */
+TRANSCRIBE_API transcribe_status transcribe_session_set_draft_bias(struct transcribe_session * session,
+                                                                   const int32_t *             draft_tokens,
+                                                                   int                         n_draft_tokens,
+                                                                   float                       bias,
+                                                                   int                         bias_tail,
+                                                                   int                         repetition_guard);
+
+/*
+ * Copy the generated token IDs from the most recent single-stream run into
+ * out_tokens (up to max_tokens) and return the total token count.
+ * Passing out_tokens == NULL queries the count without copying.
+ */
+TRANSCRIBE_API int transcribe_session_get_last_generated_tokens(const struct transcribe_session * session,
+                                                                int32_t *                         out_tokens,
+                                                                int                               max_tokens);
+
+/*
+ * Read speculative-prefill / draft-bias counters from the most recent run.
+ * Any output pointer may be NULL.
+ */
+TRANSCRIBE_API void transcribe_session_get_draft_stats(const struct transcribe_session * session,
+                                                       int *                             out_drafted,
+                                                       int *                             out_accepted,
+                                                       int *                             out_biased,
+                                                       int *                             out_passes);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

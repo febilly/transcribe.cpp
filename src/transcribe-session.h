@@ -255,6 +255,19 @@ struct transcribe_session : transcribe::SessionCore {
     uint64_t                stream_raw_tentative_start_bytes = 0;
     std::deque<std::string> stream_raw_history;
 
+    // Optional soft draft-bias & speculative-prefill state for incremental
+    // re-decoding (set via transcribe_session_set_draft_bias; consumed by
+    // Cohere Transcribe 2.0 single-stream runs).
+    std::vector<int32_t> draft_tokens;
+    float                draft_bias             = 0.0f;
+    int                  draft_bias_tail        = 0;
+    bool                 draft_repetition_guard = false;
+    std::vector<int32_t> last_generated_tokens;
+    int                  last_draft_drafted     = 0;
+    int                  last_draft_accepted    = 0;
+    int                  last_draft_biased      = 0;
+    int                  last_draft_passes      = 0;
+
     void clear_result();
 
     transcribe_session() = default;

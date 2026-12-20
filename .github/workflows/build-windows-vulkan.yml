@@ -1,0 +1,103 @@
+name: build-windows-vulkan
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to create/update (e.g. cohere-draftbias-v0.6.0-1)"
+        required: false
+        default: "cohere-draftbias-v0.6.0-1"
+        type: string
+  push:
+    tags:
+      - "cohere-draftbias-*"
+
+permissions:
+  contents: write
+
+jobs:
+  windows-x86_64-cpu-vulkan:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      VULKAN_VERSION: "1.4.350.0"
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up MSVC x64 toolchain
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Ensure Ninja is installed
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install ninja -y --no-progress
+          }
+          ninja --version
+          cmake --version
+
+      - name: Install Vulkan SDK ${{ env.VULKAN_VERSION }}
+        shell: pwsh
+        run: |
+          $sdkDir = "C:\VulkanSDK\$env:VULKAN_VERSION"
+          if (-not (Test-Path "$sdkDir\bin\glslc.exe")) {
+            $installer = "$env:RUNNER_TEMP\vulkan_sdk.exe"
+            curl.exe -fsSL -o $installer "https://sdk.lunarg.com/sdk/download/$env:VULKAN_VERSION/windows/vulkan_sdk.exe"
+            & $installer --accept-licenses --default-answer --confirm-command install
+          }
+          if (-not (Test-Path "$sdkDir\bin\glslc.exe")) {
+            throw "Vulkan SDK install failed: $sdkDir\bin\glslc.exe missing"
+          }
+          Add-Content $env:GITHUB_ENV "VULKAN_SDK=$sdkDir"
+          Add-Content $env:GITHUB_PATH "$sdkDir\bin"
+
+      - name: Configure (wheel-windows-cpu-vulkan)
+        shell: pwsh
+        run: cmake --preset wheel-windows-cpu-vulkan
+
+      - name: Build
+        shell: pwsh
+        run: cmake --build build-wheel -j
+
+      - name: Smoke test and package native tarball
+        id: pkg
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "${{ inputs.release_tag }}" }
+          if (-not $tag) { $tag = "cohere-draftbias-v0.6.0-1" }
+          $ver = $tag -replace '^cohere-draftbias-v?', ''
+          $archiveName = "transcribe-native-$ver-windows-x86_64-cpu-vulkan.tar.gz"
+          echo "tag=$tag" >> $env:GITHUB_OUTPUT
+          echo "archive=$archiveName" >> $env:GITHUB_OUTPUT
+          python scripts/ci/package_win_vulkan.py `
+            --bin-dir build-wheel/bin `
+            --out-dir dist `
+            --version $ver `
+            --archive-name $archiveName
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-windows-x86_64-cpu-vulkan
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ steps.pkg.outputs.tag }}"
+          $archive = "dist/${{ steps.pkg.outputs.archive }}"
+          $shaFile = "$archive.sha256"
+          gh release view $tag --repo "$env:GITHUB_REPOSITORY" *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $archive $shaFile --repo "$env:GITHUB_REPOSITORY" --clobber
+          } else {
+            gh release create $tag $archive $shaFile `
+              --repo "$env:GITHUB_REPOSITORY" `
+              --title "transcribe.cpp $tag (Cohere v2 draft-bias)" `
+              --notes "Fork build of handy-computer/transcribe.cpp v0.6.0 adding Cohere Transcribe 2.0 soft draft-bias, speculative prefill verification, and early repetition guard."
+          }
