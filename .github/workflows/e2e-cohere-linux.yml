@@ -1,0 +1,80 @@
+name: e2e-cohere-linux
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - "feat/cohere-draft-bias"
+    paths:
+      - ".github/workflows/e2e-cohere-linux.yml"
+      - "scripts/ci/e2e_cohere_linux.py"
+
+jobs:
+  e2e:
+    name: e2e-cohere-linux (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            sha256: "4c301c9d06580e1ec8c3bb90fa0e67de1dd741b4d527b44d1e11817d8d41ffa4"
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            sha256: "9fbd02fa5dd5c0da808e3c668aa8c78876b882f111b8957ab0ad3254032ec8f7"
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      HF_RUNTIME_REV: "ddd0de6d376c83f5e47d68171b9099962c9aab31"
+      HF_MODEL_REV: "c5ee570b152bafdede71a08da15a10526d889209"
+      MODEL_SHA256: "dc4636fdfaee6f073eedc9f596277571b0d8ae978d5cb350aea1b68f9b1d6c72"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download published Linux runtime and Cohere 2.0 GGUF from HF
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/e2e"
+          ARCHIVE="transcribe-native-0.6.0-1-linux-${{ matrix.arch }}-cpu-vulkan.tar.gz"
+          curl -fSL -o "$RUNNER_TEMP/e2e/$ARCHIVE" \
+            "https://huggingface.co/febilly/realtime-subtitle-local-runtime/resolve/${HF_RUNTIME_REV}/${ARCHIVE}"
+          echo "${{ matrix.sha256 }}  $RUNNER_TEMP/e2e/$ARCHIVE" | sha256sum -c -
+
+          curl -fSL -o "$RUNNER_TEMP/e2e/cohere-transcribe-2.0-Q5_K_M.gguf" \
+            "https://huggingface.co/handy-computer/cohere-transcribe-2.0-gguf/resolve/${HF_MODEL_REV}/cohere-transcribe-2.0-Q5_K_M.gguf"
+          echo "${MODEL_SHA256}  $RUNNER_TEMP/e2e/cohere-transcribe-2.0-Q5_K_M.gguf" | sha256sum -c -
+
+      - name: E2E CPU transcription + draft_bias + ABI check
+        run: |
+          set -euo pipefail
+          ARCHIVE="transcribe-native-0.6.0-1-linux-${{ matrix.arch }}-cpu-vulkan.tar.gz"
+          python3 scripts/ci/e2e_cohere_linux.py \
+            --runtime-tar "$RUNNER_TEMP/e2e/$ARCHIVE" \
+            --runtime-sha256 "${{ matrix.sha256 }}" \
+            --runtime-dir "$RUNNER_TEMP/e2e/rt-cpu" \
+            --model "$RUNNER_TEMP/e2e/cohere-transcribe-2.0-Q5_K_M.gguf" \
+            --audio samples/jfk.wav \
+            --backend cpu \
+            --prefix-sec 4.5
+
+      - name: Install Mesa lavapipe Vulkan driver
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libvulkan1 mesa-vulkan-drivers
+
+      - name: E2E Vulkan (lavapipe) transcription + draft_bias
+        env:
+          GGML_VK_VISIBLE_DEVICES: "0"
+          GGML_VK_DISABLE_COOPMAT2: "1"
+        run: |
+          set -euo pipefail
+          ARCHIVE="transcribe-native-0.6.0-1-linux-${{ matrix.arch }}-cpu-vulkan.tar.gz"
+          python3 scripts/ci/e2e_cohere_linux.py \
+            --runtime-tar "$RUNNER_TEMP/e2e/$ARCHIVE" \
+            --runtime-sha256 "${{ matrix.sha256 }}" \
+            --runtime-dir "$RUNNER_TEMP/e2e/rt-vk" \
+            --model "$RUNNER_TEMP/e2e/cohere-transcribe-2.0-Q5_K_M.gguf" \
+            --audio samples/jfk.wav \
+            --backend vulkan \
+            --prefix-sec 2.5 \
+            --full-sec 4.5
